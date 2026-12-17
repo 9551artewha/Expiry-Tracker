@@ -950,11 +950,11 @@ export default function App() {
   const [importSummary, setImportSummary] = useState(null);
   const fileInputRef = useRef(null);
 
-  // 목록 필터, 정렬 및 검색 상태 (반품 초기값: 임박순 / 할인 초기값: 여유순)
+  // 목록 필터, 정렬 및 검색 상태 (반품 초기값: 여유순 / 할인 초기값: 여유순)
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [onlySafeInAllTab, setOnlySafeInAllTab] = useState(false);
-  const [returnSortBy, setReturnSortBy] = useState("expiry_asc");
+  const [returnSortBy, setReturnSortBy] = useState("expiry_desc");
   const [discountSortBy, setDiscountSortBy] = useState("expiry_desc");
   const [todaySortBy, setTodaySortBy] = useState("expiry_asc");
 
