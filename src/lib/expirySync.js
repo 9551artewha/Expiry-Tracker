@@ -120,6 +120,19 @@ export async function clearCloudHistory() {
   if (error) throw error;
 }
 
+export async function deleteCloudItems(ids) {
+  if (!isSupabaseConfigured || !supabase || !Array.isArray(ids) || ids.length === 0) return;
+  const cleanIds = ids.map(String).filter(Boolean);
+  const { error } = await supabase
+    .from(ITEMS_TABLE)
+    .update({
+      deleted_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    })
+    .in("id", cleanIds);
+  if (error) throw error;
+}
+
 export async function clearAllCloudData() {
   if (!isSupabaseConfigured || !supabase) return;
   const [r1, r2] = await Promise.all([
