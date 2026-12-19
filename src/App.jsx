@@ -21,30 +21,43 @@ import {
   Zap,
   ArrowUpDown,
   Copy,
-  CalendarCheck2,
+  Cloud,
+  CloudOff,
+  RefreshCw,
 } from "lucide-react";
 import { Capacitor } from "@capacitor/core";
 import { Filesystem, Directory, Encoding } from "@capacitor/filesystem";
 import { Share } from "@capacitor/share";
+import { isSupabaseConfigured } from "./lib/supabaseClient";
+import {
+  fetchCloudState,
+  upsertCloudItem,
+  upsertCloudItems,
+  deleteCloudItem,
+  insertCloudHistory,
+  clearCloudHistory,
+  clearAllCloudData,
+  subscribeExpiryChanges,
+} from "./lib/expirySync";
 
-const STORAGE_KEY = "expiry_tracker_react_v14";
-const HISTORY_STORAGE_KEY = "expiry_tracker_purged_history_v14";
-const ALERT_SEEN_KEY = "expiry_tracker_alert_seen_v14";
+const STORAGE_KEY = "expiry_tracker_react_v13";
+const HISTORY_STORAGE_KEY = "expiry_tracker_purged_history_v13";
+const ALERT_SEEN_KEY = "expiry_tracker_alert_seen_v13";
 const CATEGORIES = ["식품", "화장품", "디퓨저"];
 const DISCOUNT_DAYS_BY_CATEGORY = {
-  식품: 60, // 2개월 전
-  화장품: 120, // 4개월 전
-  디퓨저: 120, // 4개월 전
+  식품: 60,
+  화장품: 120,
+  디퓨저: 120,
 };
 const RETURN_DAYS_BY_CATEGORY = {
-  식품: 14, // 2주 전
-  화장품: 14, // 2주 전
-  디퓨저: 0, // 유통기한 당일
+  식품: 14,
+  화장품: 14,
+  디퓨저: 0,
 };
 const RETURN_RED_HIGHLIGHT_DAYS_BY_CATEGORY = {
-  식품: 14, // 2주 전
-  화장품: 14, // 2주 전
-  디퓨저: 0, // 유통기한 당일
+  식품: 14,
+  화장품: 14,
+  디퓨저: 0,
 };
 const SUPPORTED_BARCODE_FORMATS = [
   "ean_13",
@@ -228,17 +241,6 @@ function getExpiryMeta(dateStr, category = "식품") {
 function isPastExpiry(dateStr) {
   const diffDays = getDiffDaysFromToday(dateStr);
   return diffDays !== null && diffDays < 0;
-}
-
-function isExactSameProduct(a, b) {
-  if (!a || !b) return false;
-  return (
-    String(a.barcode || "").trim() === String(b.barcode || "").trim() &&
-    String(a.code || "").trim() === String(b.code || "").trim() &&
-    String(a.name || "").trim() === String(b.name || "").trim() &&
-    String(a.category || "식품").trim() === String(b.category || "식품").trim() &&
-    String(a.expiry || "").trim() === String(b.expiry || "").trim()
-  );
 }
 
 function createHistoryEntry(item, deletedAt) {
@@ -608,22 +610,21 @@ function getDuplicateKey(item) {
 }
 
 function applyImportStrategy(existingItems, parsedItems, strategy = "skip") {
-  let nextItems = [...existingItems];
+  const existingMap = new Map();
+  existingItems.forEach((item, index) => {
+    const key = getDuplicateKey(item);
+    if (key) {
+      existingMap.set(key, index);
+    }
+  });
+
+  const nextItems = [...existingItems];
+  const seenBatchKeys = new Set();
   let addedCount = 0;
   let overwrittenCount = 0;
   let skippedDuplicateCount = 0;
-  let autoDeletedExactCount = 0;
 
   for (const incoming of parsedItems) {
-    // 1) 모든 항목(바코드, 코드, 품명, 분류, 유통기한)이 동일한 경우 자동 삭제
-    const exactMatched = nextItems.some((it) => isExactSameProduct(it, incoming));
-    if (exactMatched) {
-      nextItems = nextItems.filter((it) => !isExactSameProduct(it, incoming));
-      autoDeletedExactCount += 1;
-      continue;
-    }
-
-    // 2) 일부 항목(코드+유통기한)만 중복되는 경우 기존 전략(덮어쓰기/건너뛰기) 적용
     const key = getDuplicateKey(incoming);
     if (!key) {
       nextItems.push(incoming);
@@ -631,17 +632,29 @@ function applyImportStrategy(existingItems, parsedItems, strategy = "skip") {
       continue;
     }
 
-    const existingIdx = nextItems.findIndex((it) => getDuplicateKey(it) === key);
-    if (existingIdx === -1) {
+    const existingIdx = existingMap.get(key);
+    const isDuplicate = existingIdx !== undefined || seenBatchKeys.has(key);
+
+    if (!isDuplicate) {
+      existingMap.set(key, nextItems.length);
+      seenBatchKeys.add(key);
       nextItems.push(incoming);
       addedCount += 1;
       continue;
     }
 
     if (strategy === "overwrite") {
-      const prevId = nextItems[existingIdx].id;
-      nextItems[existingIdx] = { ...incoming, id: prevId };
-      overwrittenCount += 1;
+      if (existingIdx !== undefined) {
+        const prevId = nextItems[existingIdx].id;
+        nextItems[existingIdx] = { ...incoming, id: prevId };
+        overwrittenCount += 1;
+      } else {
+        const matchIdx = nextItems.findIndex((it) => getDuplicateKey(it) === key);
+        if (matchIdx >= 0) {
+          nextItems[matchIdx] = { ...incoming, id: nextItems[matchIdx].id };
+          overwrittenCount += 1;
+        }
+      }
     } else {
       skippedDuplicateCount += 1;
     }
@@ -652,7 +665,6 @@ function applyImportStrategy(existingItems, parsedItems, strategy = "skip") {
     addedCount,
     overwrittenCount,
     skippedDuplicateCount,
-    autoDeletedExactCount,
   };
 }
 
@@ -867,7 +879,7 @@ function FilterAndSearchBar({
                 aria-label="목록 정렬"
                 className="cursor-pointer bg-transparent py-0.5 text-xs font-semibold text-slate-800 outline-none"
               >
-                <option value="expiry_asc">유통기한 임박순</option>
+                <option value="expiry_desc">유통기한 여유순</option>
                 <option value="expiry_desc">유통기한 여유순</option>
                 <option value="name_asc">품명 가나다순</option>
                 <option value="code_asc">코드순</option>
@@ -899,6 +911,12 @@ export default function App() {
   const [purgedHistory, setPurgedHistory] = useState(initialData.purgedHistory);
   const [purgedNoticeCount, setPurgedNoticeCount] = useState(initialData.purgedNoticeCount);
   const [currentDateKey, setCurrentDateKey] = useState(() => getTodayKey());
+
+  // Supabase 동기화 상태
+  const [syncStatus, setSyncStatus] = useState(() =>
+    isSupabaseConfigured ? "idle" : "local_only"
+  );
+  const [lastSyncedAt, setLastSyncedAt] = useState("");
 
   const [activeTab, setActiveTab] = useState("register");
 
@@ -945,18 +963,24 @@ export default function App() {
   const globalScanBufferRef = useRef("");
   const globalScanTimerRef = useRef(null);
 
+  // 실시간 동기화 중 모달/중복 확인 가드용 ref
+  const guardRef = useRef({
+    editingItem: null,
+    pendingFormDuplicate: null,
+    pendingImport: null,
+  });
+
   // CSV 일괄 업로드 상태
   const [pendingImport, setPendingImport] = useState(null);
   const [importSummary, setImportSummary] = useState(null);
   const fileInputRef = useRef(null);
 
-  // 목록 필터, 정렬 및 검색 상태 (반품 초기값: 여유순 / 할인 초기값: 여유순)
+  // 목록 필터, 정렬 및 검색 상태
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [onlySafeInAllTab, setOnlySafeInAllTab] = useState(false);
-  const [returnSortBy, setReturnSortBy] = useState("expiry_desc");
+  const [returnSortBy, setReturnSortBy] = useState("expiry_asc");
   const [discountSortBy, setDiscountSortBy] = useState("expiry_desc");
-  const [todaySortBy, setTodaySortBy] = useState("expiry_asc");
 
   // 브라우저 알림 및 배너 상태
   const [notifPermission, setNotifPermission] = useState(() => {
@@ -966,6 +990,14 @@ export default function App() {
     return "unsupported";
   });
   const [bannerDismissed, setBannerDismissed] = useState(false);
+
+  useEffect(() => {
+    guardRef.current = {
+      editingItem,
+      pendingFormDuplicate,
+      pendingImport,
+    };
+  }, [editingItem, pendingFormDuplicate, pendingImport]);
 
   useEffect(() => {
     try {
@@ -982,6 +1014,102 @@ export default function App() {
       // 스토리지 예외 무시
     }
   }, [purgedHistory]);
+
+  function formatNowTime() {
+    const now = new Date();
+    return now.toTimeString().slice(0, 8);
+  }
+
+  async function runCloudSyncAction(actionFn) {
+    if (!isSupabaseConfigured) return;
+    setSyncStatus("syncing");
+    try {
+      await actionFn();
+      setSyncStatus("synced");
+      setLastSyncedAt(formatNowTime());
+    } catch {
+      setSyncStatus("error");
+    }
+  }
+
+  async function pullFromCloud(allowSeedIfEmpty = false) {
+    if (!isSupabaseConfigured) return;
+    setSyncStatus("syncing");
+    try {
+      const remote = await fetchCloudState();
+      if (!remote) return;
+
+      const localItems = initialData.items;
+      const localHistory = initialData.purgedHistory;
+
+      if (
+        allowSeedIfEmpty &&
+        remote.items.length === 0 &&
+        remote.purgedHistory.length === 0 &&
+        localItems.length > 0
+      ) {
+        await upsertCloudItems(localItems);
+        if (localHistory.length > 0) {
+          await insertCloudHistory(localHistory);
+        }
+        setSyncStatus("synced");
+        setLastSyncedAt(formatNowTime());
+        return;
+      }
+
+      const todayKey = getTodayKey();
+      const { activeItems, purgedEntries } = purgePastItems(remote.items, todayKey);
+      setItems(activeItems);
+      setPurgedHistory(
+        purgedEntries.length > 0
+          ? [...purgedEntries, ...remote.purgedHistory]
+          : remote.purgedHistory
+      );
+      if (purgedEntries.length > 0) {
+        setPurgedNoticeCount((c) => c + purgedEntries.length);
+        await insertCloudHistory(purgedEntries);
+      }
+      setSyncStatus("synced");
+      setLastSyncedAt(formatNowTime());
+    } catch {
+      setSyncStatus("error");
+    }
+  }
+
+  useEffect(() => {
+    if (!isSupabaseConfigured) return;
+
+    let cancelled = false;
+    let syncTimer = null;
+
+    (async () => {
+      if (!cancelled) {
+        await pullFromCloud(true);
+      }
+    })();
+
+    const unsubscribe = subscribeExpiryChanges(() => {
+      const {
+        editingItem: curEdit,
+        pendingFormDuplicate: curDup,
+        pendingImport: curImp,
+      } = guardRef.current;
+      if (curEdit || curDup || curImp) return;
+
+      clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => {
+        if (!cancelled) {
+          pullFromCloud(false);
+        }
+      }, 250);
+    });
+
+    return () => {
+      cancelled = true;
+      clearTimeout(syncTimer);
+      unsubscribe();
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -1039,6 +1167,7 @@ export default function App() {
           if (purgedEntries.length > 0) {
             setPurgedNoticeCount((c) => c + purgedEntries.length);
             setPurgedHistory((h) => [...purgedEntries, ...h]);
+            runCloudSyncAction(() => insertCloudHistory(purgedEntries));
             return activeItems;
           }
           return prev;
@@ -1225,18 +1354,12 @@ export default function App() {
   const totalBadgeCounts = useMemo(() => {
     let returnCount = 0;
     let discountCount = 0;
-    let todayCount = 0;
     for (const item of items) {
       const meta = getExpiryMeta(item.expiry, item.category || "식품");
       if (meta.group === "return") returnCount += 1;
       else if (meta.group === "discount") discountCount += 1;
-
-      if (meta.isReturnHighlightDay || meta.isDiscountStartToday) {
-        todayCount += 1;
-      }
     }
     return {
-      today: todayCount,
       return: returnCount,
       discount: discountCount,
       all: items.length,
@@ -1264,9 +1387,6 @@ export default function App() {
 
     const buckets = {
       all: sorted,
-      today: [],
-      todayReturn: [],
-      todayDiscount: [],
       return: [],
       discount: [],
       expired: [],
@@ -1276,24 +1396,13 @@ export default function App() {
     for (const item of sorted) {
       const meta = getExpiryMeta(item.expiry, item.category || "식품");
       buckets[meta.group].push(item);
-
-      if (meta.isReturnHighlightDay) {
-        buckets.todayReturn.push(item);
-        buckets.today.push(item);
-      } else if (meta.isDiscountStartToday) {
-        buckets.todayDiscount.push(item);
-        buckets.today.push(item);
-      }
     }
 
     buckets.return = sortItemsByOption(buckets.return, returnSortBy);
     buckets.discount = sortItemsByOption(buckets.discount, discountSortBy);
-    buckets.today = sortItemsByOption(buckets.today, todaySortBy);
-    buckets.todayReturn = sortItemsByOption(buckets.todayReturn, todaySortBy);
-    buckets.todayDiscount = sortItemsByOption(buckets.todayDiscount, todaySortBy);
 
     return buckets;
-  }, [categoryScopedItems, searchQuery, returnSortBy, discountSortBy, todaySortBy]);
+  }, [categoryScopedItems, searchQuery, returnSortBy, discountSortBy]);
 
   const returnHighlightCount = useMemo(() => {
     return groupedLists.return.filter(
@@ -1518,20 +1627,6 @@ export default function App() {
       expiry,
     };
 
-    // 모든 항목(바코드, 코드, 품명, 분류, 유통기한)이 중복될 경우 기존 항목과 함께 자동 삭제
-    const exactDuplicateExists = items.some((it) => isExactSameProduct(it, candidate));
-    if (exactDuplicateExists) {
-      setItems((prev) => prev.filter((it) => !isExactSameProduct(it, candidate)));
-      resetFormFields();
-      showQuickToast(`'${trimmedName}'의 모든 항목이 중복되어 자동 삭제되었습니다.`);
-      if (continuousScanMode) {
-        setTimeout(() => {
-          barcodeInputRef.current?.focus();
-        }, 40);
-      }
-      return;
-    }
-
     const dupKey = getDuplicateKey(candidate);
     if (dupKey) {
       const existingMatch = items.find((it) => getDuplicateKey(it) === dupKey);
@@ -1555,6 +1650,7 @@ export default function App() {
 
     const meta = getExpiryMeta(newItem.expiry, newItem.category);
     setItems((prev) => [...prev, newItem]);
+    runCloudSyncAction(() => upsertCloudItem(newItem));
     resetFormFields();
     showQuickToast(`'${newItem.name}' 등록 완료 (${meta.label})`);
     if (continuousScanMode) {
@@ -1567,9 +1663,11 @@ export default function App() {
   function handleOverwriteFormDuplicate() {
     if (!pendingFormDuplicate) return;
     const { existingItem, newData } = pendingFormDuplicate;
+    const updatedItem = { ...existingItem, ...newData };
     setItems((prev) =>
-      prev.map((it) => (it.id === existingItem.id ? { ...it, ...newData } : it))
+      prev.map((it) => (it.id === existingItem.id ? updatedItem : it))
     );
+    runCloudSyncAction(() => upsertCloudItem(updatedItem));
     resetFormFields();
     showQuickToast(`'${newData.name}' 정보가 덮어쓰기 되었습니다.`);
     if (continuousScanMode) {
@@ -1642,9 +1740,11 @@ export default function App() {
       }
     }
 
+    const updatedItem = { ...editingItem, ...updatedCandidate };
     setItems((prev) =>
-      prev.map((it) => (it.id === editingItem.id ? { ...it, ...updatedCandidate } : it))
+      prev.map((it) => (it.id === editingItem.id ? updatedItem : it))
     );
+    runCloudSyncAction(() => upsertCloudItem(updatedItem));
     closeEditModal();
     showQuickToast(`'${trimmedName}' 정보가 수정되었습니다.`);
   }
@@ -1652,13 +1752,11 @@ export default function App() {
   function commitImport(fileName, parsed, errors, strategy) {
     const todayKey = getTodayKey();
     const { activeItems, purgedEntries } = purgePastItems(parsed, todayKey);
-    const {
-      nextItems,
-      addedCount,
-      overwrittenCount,
-      skippedDuplicateCount,
-      autoDeletedExactCount,
-    } = applyImportStrategy(items, activeItems, strategy);
+    const { nextItems, addedCount, overwrittenCount, skippedDuplicateCount } = applyImportStrategy(
+      items,
+      activeItems,
+      strategy
+    );
     const notices = [];
     if (purgedEntries.length > 0) {
       notices.push(
@@ -1666,20 +1764,20 @@ export default function App() {
       );
       setPurgedHistory((h) => [...purgedEntries, ...h]);
     }
-    if (autoDeletedExactCount > 0) {
-      notices.push(
-        `모든 항목이 완전히 중복된 ${autoDeletedExactCount}개 품목이 자동 삭제되었습니다.`
-      );
-    }
 
     setItems(nextItems);
+    runCloudSyncAction(async () => {
+      await upsertCloudItems(nextItems);
+      if (purgedEntries.length > 0) {
+        await insertCloudHistory(purgedEntries);
+      }
+    });
     setPendingImport(null);
     setImportSummary({
       fileName,
       addedCount,
       overwrittenCount,
       skippedDuplicateCount,
-      autoDeletedExactCount,
       notices,
       errors,
     });
@@ -1697,17 +1795,13 @@ export default function App() {
 
       const existingKeys = new Set(items.map(getDuplicateKey).filter(Boolean));
       const seenKeys = new Set();
-      const partialDuplicates = [];
+      const duplicates = [];
 
       for (const item of activeItems) {
-        // 모든 항목이 완전히 일치하면 자동 삭제 처리하므로 묻지 않음
-        if (items.some((it) => isExactSameProduct(it, item))) {
-          continue;
-        }
         const key = getDuplicateKey(item);
         if (!key) continue;
         if (existingKeys.has(key) || seenKeys.has(key)) {
-          partialDuplicates.push(item);
+          duplicates.push(item);
         } else {
           seenKeys.add(key);
         }
@@ -1717,13 +1811,13 @@ export default function App() {
         fileInputRef.current.value = "";
       }
 
-      if (partialDuplicates.length > 0) {
+      if (duplicates.length > 0) {
         setImportSummary(null);
         setPendingImport({
           fileName: file.name,
           parsed,
           errors,
-          duplicates: partialDuplicates,
+          duplicates,
         });
       } else {
         commitImport(file.name, parsed, errors, "skip");
@@ -1734,6 +1828,7 @@ export default function App() {
 
   function handleDeleteItem(id) {
     setItems((prev) => prev.filter((item) => item.id !== id));
+    runCloudSyncAction(() => deleteCloudItem(id));
     if (editingItem?.id === id) {
       closeEditModal();
     }
@@ -1741,6 +1836,7 @@ export default function App() {
 
   function handleClearHistory() {
     setPurgedHistory([]);
+    runCloudSyncAction(() => clearCloudHistory());
   }
 
   function handleDeleteAllData() {
@@ -1752,6 +1848,7 @@ export default function App() {
     setPendingFormDuplicate(null);
     setConfirmDeleteAll(false);
     closeEditModal();
+    runCloudSyncAction(() => clearAllCloudData());
 
     try {
       localStorage.removeItem(STORAGE_KEY);
@@ -1783,15 +1880,6 @@ export default function App() {
       badge: null,
       activeColor: "text-blue-600",
       activeBg: "bg-blue-50",
-    },
-    {
-      key: "today",
-      label: "TODAY",
-      icon: CalendarCheck2,
-      badge: totalBadgeCounts.today,
-      badgeClass: "bg-indigo-600 text-white",
-      activeColor: "text-indigo-700",
-      activeBg: "bg-indigo-50",
     },
     {
       key: "return",
@@ -1854,11 +1942,43 @@ export default function App() {
           <div className="flex items-center gap-1.5 sm:gap-2">
             <button
               type="button"
-              onClick={() => setActiveTab("today")}
-              className="cursor-pointer rounded-full bg-indigo-100 px-2.5 py-1 text-xs font-bold text-indigo-800 transition hover:bg-indigo-200/80"
+              onClick={() => pullFromCloud(false)}
+              disabled={!isSupabaseConfigured || syncStatus === "syncing"}
+              title={
+                !isSupabaseConfigured
+                  ? "로컬 전용 모드 (Supabase 미설정)"
+                  : lastSyncedAt
+                  ? `마지막 동기화: ${lastSyncedAt} · 클릭하여 새로고침`
+                  : "클라우드 동기화 새로고침"
+              }
+              className={`inline-flex min-h-[34px] cursor-pointer items-center gap-1 rounded-xl border px-2.5 py-1.5 text-[11px] font-semibold transition disabled:cursor-default ${
+                syncStatus === "synced"
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                  : syncStatus === "syncing"
+                  ? "border-blue-200 bg-blue-50 text-blue-700"
+                  : syncStatus === "error"
+                  ? "border-rose-200 bg-rose-50 text-rose-700"
+                  : "border-slate-200 bg-slate-50 text-slate-500"
+              }`}
             >
-              TODAY {totalBadgeCounts.today}
+              {syncStatus === "syncing" ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+              ) : syncStatus === "local_only" ? (
+                <CloudOff className="h-3.5 w-3.5" />
+              ) : (
+                <Cloud className="h-3.5 w-3.5" />
+              )}
+              <span className="hidden sm:inline">
+                {syncStatus === "synced"
+                  ? "동기화됨"
+                  : syncStatus === "syncing"
+                  ? "동기화 중"
+                  : syncStatus === "error"
+                  ? "오프라인/재시도"
+                  : "로컬"}
+              </span>
             </button>
+
             <button
               type="button"
               onClick={() => setActiveTab("return")}
@@ -1905,7 +2025,7 @@ export default function App() {
           aria-label="데스크톱 메뉴 탭"
           className="mx-auto hidden max-w-4xl border-t border-slate-100 px-4 md:block"
         >
-          <div className="grid grid-cols-6 gap-1.5 py-2">
+          <div className="grid grid-cols-5 gap-1.5 py-2">
             {navTabs.map((tab) => {
               const Icon = tab.icon;
               const isActive = activeTab === tab.key;
@@ -1914,7 +2034,7 @@ export default function App() {
                   key={tab.key}
                   type="button"
                   onClick={() => setActiveTab(tab.key)}
-                  className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-xl px-2.5 py-2 text-xs font-bold transition ${
+                  className={`flex cursor-pointer items-center justify-center gap-2 rounded-xl px-3 py-2 text-xs font-bold transition ${
                     isActive
                       ? `${tab.activeBg} ${tab.activeColor} ring-1 ring-inset ring-black/5`
                       : "text-slate-600 hover:bg-slate-100/80 hover:text-slate-900"
@@ -1988,22 +2108,12 @@ export default function App() {
               <div className="space-y-0.5">
                 <p className="font-bold">오늘 기준 조치 필요 품목 알림</p>
                 <p className="text-xs text-amber-900">
-                  TODAY 시작 <span className="font-bold">{totalBadgeCounts.today}건</span> · 반품 대상{" "}
-                  <span className="font-bold">{alertTargets.returnItems.length}건</span> · 할인 대상{" "}
+                  반품 대상 <span className="font-bold">{alertTargets.returnItems.length}건</span> · 할인 대상{" "}
                   <span className="font-bold">{alertTargets.discountItems.length}건</span>이 있습니다.
                 </p>
               </div>
             </div>
-            <div className="flex shrink-0 flex-wrap items-center gap-2">
-              {totalBadgeCounts.today > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("today")}
-                  className="min-h-[34px] cursor-pointer rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-700"
-                >
-                  TODAY 열기
-                </button>
-              )}
+            <div className="flex shrink-0 items-center gap-2">
               {alertTargets.returnItems.length > 0 && (
                 <button
                   type="button"
@@ -2045,7 +2155,7 @@ export default function App() {
                 <div>
                   <h2 className="text-base font-bold text-slate-900">새 제품 등록</h2>
                   <p className="text-xs text-slate-500">
-                    기존 등록 바코드는 품명·코드·분류가 자동 입력되며, 모든 항목이 중복되면 자동 삭제됩니다.
+                    기존 등록 바코드는 품명·코드·분류가 자동 입력되며 유통기한만 입력하면 됩니다.
                   </p>
                 </div>
 
@@ -2184,16 +2294,10 @@ export default function App() {
                         onBlur={() => setIsBarcodeFocused(false)}
                         onKeyDown={handleBarcodeKeyDown}
                         onChange={(e) => {
-                          const nextVal = e.target.value;
-                          setBarcode(nextVal);
+                          setBarcode(e.target.value);
                           if (pendingFormDuplicate) setPendingFormDuplicate(null);
                           if (autoFilledNotice) setAutoFilledNotice("");
                           if (newBarcodeNotice) setNewBarcodeNotice("");
-
-                          const trimmed = nextVal.trim();
-                          if (trimmed.length >= 6) {
-                            processScannedBarcode(trimmed);
-                          }
                         }}
                         placeholder="스캐너로 찍거나 번호 입력"
                         className={`w-full rounded-xl border py-2.5 pr-3 pl-9 font-mono text-sm outline-none transition ${
@@ -2477,8 +2581,6 @@ export default function App() {
                         ` · 덮어쓰기 ${importSummary.overwrittenCount}건`}
                       {importSummary.skippedDuplicateCount > 0 &&
                         ` · 중복 건너뜀 ${importSummary.skippedDuplicateCount}건`}
-                      {importSummary.autoDeletedExactCount > 0 &&
-                        ` · 완전중복 자동삭제 ${importSummary.autoDeletedExactCount}건`}
                       {importSummary.errors.length > 0 && ` · 오류 ${importSummary.errors.length}건`}
                     </p>
                     <button
@@ -2534,121 +2636,7 @@ export default function App() {
           </div>
         )}
 
-        {/* 2. [TODAY] 탭 화면 (오늘 시작하는 반품 & 할인 모아보기) */}
-        {activeTab === "today" && (
-          <div className="space-y-4">
-            <div className="flex flex-col justify-between gap-3 rounded-2xl border border-indigo-200 bg-gradient-to-br from-indigo-50 via-blue-50/70 to-amber-50/50 p-4 sm:flex-row sm:items-center">
-              <div className="space-y-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-600 text-white">
-                    <CalendarCheck2 className="h-4 w-4" />
-                  </span>
-                  <h2 className="text-base font-bold text-indigo-950">
-                    TODAY 시작 반품 · 할인 ({groupedLists.today.length}건)
-                  </h2>
-                  {groupedLists.todayReturn.length > 0 && (
-                    <span className="rounded-full bg-rose-600 px-2.5 py-0.5 text-[11px] font-extrabold text-white">
-                      반품 시작 {groupedLists.todayReturn.length}건
-                    </span>
-                  )}
-                  {groupedLists.todayDiscount.length > 0 && (
-                    <span className="rounded-full bg-yellow-300 px-2.5 py-0.5 text-[11px] font-extrabold text-yellow-950">
-                      할인 시작 {groupedLists.todayDiscount.length}건
-                    </span>
-                  )}
-                </div>
-                <p className="text-xs text-indigo-950/90">
-                  오늘 반품이 시작되는 품목(<span className="font-bold text-rose-700">붉은색 음영</span>: 식품·화장품 D-14, 디퓨저 D-Day)과 오늘 할인이 시작되는 품목(<span className="font-bold text-yellow-900">노란색 음영</span>: 식품 D-60, 화장품·디퓨저 D-120)입니다. 항목을 누르면 바코드가 복사됩니다.
-                </p>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => handleExportCsv(downloadListCsv(groupedLists.today, "TODAY_시작_리스트"))}
-                disabled={groupedLists.today.length === 0}
-                className="inline-flex min-h-[38px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white shadow-2xs transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                <Download className="h-3.5 w-3.5" />
-                <span>TODAY CSV 다운로드 ({groupedLists.today.length})</span>
-              </button>
-            </div>
-
-            <FilterAndSearchBar
-              categoryFilter={categoryFilter}
-              onCategoryChange={setCategoryFilter}
-              searchQuery={searchQuery}
-              onSearchChange={setSearchQuery}
-              sortBy={todaySortBy}
-              onSortChange={setTodaySortBy}
-              placeholder="TODAY 대상 품명, 8자리 코드, 바코드 검색..."
-            />
-
-            {groupedLists.today.length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-indigo-300 bg-white py-14 text-center">
-                <p className="text-sm font-semibold text-slate-700">
-                  오늘 시작하는 반품 또는 할인 대상 제품이 없습니다.
-                </p>
-                <p className="mt-1 text-xs text-slate-500">
-                  반품 시작일(D-14 / D-Day) 또는 할인 시작일(D-60 / D-120)에 도달한 제품이 자동으로 이곳에 모입니다.
-                </p>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                {groupedLists.todayReturn.length > 0 && (
-                  <div className="space-y-2">
-                    <div className="flex items-center gap-2 px-1">
-                      <span className="h-2.5 w-2.5 rounded-full bg-rose-600" />
-                      <h3 className="text-xs font-bold text-rose-800">
-                        오늘 반품 시작 ({groupedLists.todayReturn.length}건)
-                      </h3>
-                    </div>
-                    <ul className="space-y-2.5">
-                      {groupedLists.todayReturn.map((item) => (
-                        <ProductCard
-                          key={item.id}
-                          item={item}
-                          onEdit={openEditModal}
-                          onDelete={handleDeleteItem}
-                          onCopyBarcode={handleCopyItemBarcode}
-                          copyBarcodeOnCardClick
-                          highlightReturnDDay
-                          highlightDiscountStartToday
-                        />
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                {groupedLists.todayDiscount.length > 0 && (
-                  <div className="space-y-2">
-                    <div className="flex items-center gap-2 px-1">
-                      <span className="h-2.5 w-2.5 rounded-full bg-yellow-400 ring-1 ring-yellow-600/40" />
-                      <h3 className="text-xs font-bold text-yellow-900">
-                        오늘 할인 시작 ({groupedLists.todayDiscount.length}건)
-                      </h3>
-                    </div>
-                    <ul className="space-y-2.5">
-                      {groupedLists.todayDiscount.map((item) => (
-                        <ProductCard
-                          key={item.id}
-                          item={item}
-                          onEdit={openEditModal}
-                          onDelete={handleDeleteItem}
-                          onCopyBarcode={handleCopyItemBarcode}
-                          copyBarcodeOnCardClick
-                          highlightReturnDDay
-                          highlightDiscountStartToday
-                        />
-                      ))}
-                    </ul>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* 3. [반품] 탭 화면 */}
+        {/* 2. [반품] 탭 화면 */}
         {activeTab === "return" && (
           <div className="space-y-4">
             <div className="flex flex-col justify-between gap-3 rounded-2xl border border-amber-200 bg-gradient-to-br from-amber-50 to-orange-50/70 p-4 sm:flex-row sm:items-center">
@@ -2720,7 +2708,7 @@ export default function App() {
           </div>
         )}
 
-        {/* 4. [할인] 탭 화면 */}
+        {/* 3. [할인] 탭 화면 */}
         {activeTab === "discount" && (
           <div className="space-y-4">
             <div className="flex flex-col justify-between gap-3 rounded-2xl border border-sky-200 bg-gradient-to-br from-sky-50 to-blue-50/70 p-4 sm:flex-row sm:items-center">
@@ -2792,7 +2780,7 @@ export default function App() {
           </div>
         )}
 
-        {/* 5. [전체 재고] 탭 화면 */}
+        {/* 4. [전체 재고] 탭 화면 */}
         {activeTab === "all" && (
           <div className="space-y-4">
             <div className="flex flex-col justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs sm:flex-row sm:items-center">
@@ -2906,7 +2894,7 @@ export default function App() {
           </div>
         )}
 
-        {/* 6. [삭제 이력] 탭 화면 */}
+        {/* 5. [삭제 이력] 탭 화면 */}
         {activeTab === "history" && (
           <div className="space-y-4">
             <div className="flex flex-col justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs sm:flex-row sm:items-center">
@@ -3234,9 +3222,9 @@ export default function App() {
 
       <nav
         aria-label="하단 앱 메뉴 탭"
-        className="fixed right-0 bottom-0 left-0 z-40 border-t border-slate-200/90 bg-white/95 px-1 pt-1.5 pb-2 backdrop-blur-md md:hidden"
+        className="fixed right-0 bottom-0 left-0 z-40 border-t border-slate-200/90 bg-white/95 px-1.5 pt-1.5 pb-2 backdrop-blur-md md:hidden"
       >
-        <div className="mx-auto grid max-w-lg grid-cols-6 gap-0.5">
+        <div className="mx-auto grid max-w-lg grid-cols-5 gap-1">
           {navTabs.map((tab) => {
             const Icon = tab.icon;
             const isActive = activeTab === tab.key;
@@ -3245,23 +3233,23 @@ export default function App() {
                 key={tab.key}
                 type="button"
                 onClick={() => setActiveTab(tab.key)}
-                className={`relative flex min-h-[52px] cursor-pointer flex-col items-center justify-center gap-1 rounded-xl px-0.5 py-1.5 transition active:scale-95 ${
+                className={`relative flex min-h-[52px] cursor-pointer flex-col items-center justify-center gap-1 rounded-xl px-1 py-1.5 transition active:scale-95 ${
                   isActive
                     ? `${tab.activeBg} ${tab.activeColor}`
                     : "text-slate-500 hover:bg-slate-100/70 hover:text-slate-800"
                 }`}
               >
                 <div className="relative">
-                  <Icon className="h-4 w-4" />
+                  <Icon className="h-5 w-5" />
                   {tab.badge !== null && tab.badge > 0 && (
                     <span
-                      className={`absolute -top-1.5 -right-2.5 flex h-4 min-w-[15px] items-center justify-center rounded-full px-1 text-[9px] leading-none font-extrabold ${tab.badgeClass}`}
+                      className={`absolute -top-1.5 -right-3 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[10px] leading-none font-extrabold ${tab.badgeClass}`}
                     >
                       {tab.badge > 99 ? "99+" : tab.badge}
                     </span>
                   )}
                 </div>
-                <span className="text-[10px] leading-none font-bold">{tab.label}</span>
+                <span className="text-[11px] leading-none font-bold">{tab.label}</span>
               </button>
             );
           })}
